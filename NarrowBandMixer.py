@@ -27,7 +27,7 @@ class NbMixerWindow(QWidget):
         """ Constructor for our UI class """
         super().__init__()
         self.setWindowTitle(f"Dual Narrow Band Mixer")
-        self.setFixedWidth(600)
+        self.setFixedWidth(500)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
 
         # Siril connection
@@ -56,6 +56,10 @@ class NbMixerWindow(QWidget):
             "green": {"ha": 50, "oiii": 50},
             "blue": {"ha": 0, "oiii": 100},
         }
+        # normalization parameters
+        self.reject_low = 0.05
+        self.reject_high = 0.95
+        self.strength = 1.0
         
         self.create_widgets()
 
@@ -104,6 +108,58 @@ class NbMixerWindow(QWidget):
         layout.addWidget(comps_box)
         layout.addSpacing(10)
 
+        # Add Normalization component
+        norm_box = QGroupBox(" Normalization ")
+        norm_box.setLayout(QVBoxLayout())
+
+        # reject_low slider
+        reject_low_row = QHBoxLayout()
+        reject_low_name_label = QLabel("Reject Low:")
+        reject_low_name_label.setFixedWidth(80)
+        reject_low_row.addWidget(reject_low_name_label)
+        reject_low_slider = QSlider(Qt.Orientation.Horizontal)
+        reject_low_slider.setRange(0, 100)
+        reject_low_slider.setValue(int(self.reject_low * 100))
+        reject_low_slider.valueChanged.connect(self.on_reject_low_changed)
+        reject_low_row.addWidget(reject_low_slider, 1)
+        self.reject_low_value_label = QLabel(f"{self.reject_low:.2f}")
+        self.reject_low_value_label.setFixedWidth(40)
+        reject_low_row.addWidget(self.reject_low_value_label)
+        norm_box.layout().addLayout(reject_low_row)
+
+        # reject_high slider
+        reject_high_row = QHBoxLayout()
+        reject_high_name_label = QLabel("Reject High:")
+        reject_high_name_label.setFixedWidth(80)
+        reject_high_row.addWidget(reject_high_name_label)
+        reject_high_slider = QSlider(Qt.Orientation.Horizontal)
+        reject_high_slider.setRange(0, 100)
+        reject_high_slider.setValue(int(self.reject_high * 100))
+        reject_high_slider.valueChanged.connect(self.on_reject_high_changed)
+        reject_high_row.addWidget(reject_high_slider, 1)
+        self.reject_high_value_label = QLabel(f"{self.reject_high:.2f}")
+        self.reject_high_value_label.setFixedWidth(40)
+        reject_high_row.addWidget(self.reject_high_value_label)
+        norm_box.layout().addLayout(reject_high_row)
+
+        # strength slider
+        strength_row = QHBoxLayout()
+        strength_name_label = QLabel("Strength:")
+        strength_name_label.setFixedWidth(80)
+        strength_row.addWidget(strength_name_label)
+        strength_slider = QSlider(Qt.Orientation.Horizontal)
+        strength_slider.setRange(0, 200)
+        strength_slider.setValue(int(self.strength * 100))
+        strength_slider.valueChanged.connect(self.on_strength_changed)
+        strength_row.addWidget(strength_slider, 1)
+        self.strength_value_label = QLabel(f"{self.strength * 100:.0f}%")
+        self.strength_value_label.setFixedWidth(40)
+        strength_row.addWidget(self.strength_value_label)
+        norm_box.layout().addLayout(strength_row)
+
+        layout.addWidget(norm_box)
+        layout.addSpacing(10)
+
         # Add Blender component
         blender_box = QGroupBox(" Mixer ")
         blender_box.setLayout(QVBoxLayout())
@@ -117,16 +173,19 @@ class NbMixerWindow(QWidget):
 
             for comp, comp_name in (("ha", "Ha"), ("oiii", "OIII")):
                 row = QHBoxLayout()
-                label = QLabel(f"{comp_name}: {self.mix[channel][comp]}%")
-                label.setFixedWidth(VALUE_LABEL_WIDTH)
-                row.addWidget(label)
+                name_label = QLabel(f"{comp_name}:")
+                name_label.setFixedWidth(40)
+                row.addWidget(name_label)
                 slider = QSlider(Qt.Orientation.Horizontal)
                 slider.setRange(0, MAX_PERCENT)
                 slider.setValue(self.mix[channel][comp])
+                value_label = QLabel(f"{self.mix[channel][comp]}%")
+                value_label.setFixedWidth(50)
                 slider.valueChanged.connect(
-                    lambda value, c=channel, k=comp, n=comp_name, lbl=label:
+                    lambda value, c=channel, k=comp, n=comp_name, lbl=value_label:
                         self.on_slider_changed(c, k, n, lbl, value))
-                row.addWidget(slider)
+                row.addWidget(slider, 1)
+                row.addWidget(value_label)
                 box.layout().addLayout(row)
 
         layout.addWidget(blender_box)
@@ -149,8 +208,94 @@ class NbMixerWindow(QWidget):
     def on_slider_changed(self, channel, comp, comp_name, label, value):
         """ Any mixer slider changed """
         self.mix[channel][comp] = value
-        label.setText(f"{comp_name}: {value}%")
+        label.setText(f"{value}%")
 
+    def on_reject_low_changed(self, value):
+        """ Reject low slider changed """
+        self.reject_low = value / 100.0
+        self.reject_low_value_label.setText(f"{self.reject_low:.2f}")
+
+    def on_reject_high_changed(self, value):
+        """ Reject high slider changed """
+        self.reject_high = value / 100.0
+        self.reject_high_value_label.setText(f"{self.reject_high:.2f}")
+
+    def on_strength_changed(self, value):
+        """ Strength slider changed """
+        self.strength = value / 100.0
+        self.strength_value_label.setText(f"{self.strength * 100:.0f}%")
+
+    def normalize_oiii(self, ha_data: np.ndarray, oiii_data: np.ndarray, 
+                      reject_low: float = 0.05, reject_high: float = 0.92,
+                      strength: float = 1.0) -> np.ndarray:
+        """ 
+        Normalize OIII data to match Ha median level while minimizing noise amplification.
+        
+        Uses percentiles within the valid data range (reject_low to reject_high) to calculate
+        the scaling factor, avoiding noisy data at the extremes.
+        
+        Args:
+            ha_data: Ha channel data
+            oiii_data: OIII channel data  
+            reject_low: Lower percentile threshold (default 0.05 = 5th percentile)
+            reject_high: Upper percentile threshold (default 0.92 = 92nd percentile)
+            strength: Normalization strength multiplier (default 1.0 = 100%)
+                     0.0 = no normalization, 1.0 = full normalization, >1.0 = over-normalize
+        
+        Returns:
+            Normalized OIII data
+        """
+        # Calculate percentile bounds for valid data range
+        ha_low = np.percentile(ha_data, reject_low * 100)
+        ha_high = np.percentile(ha_data, reject_high * 100)
+        oiii_low = np.percentile(oiii_data, reject_low * 100)
+        oiii_high = np.percentile(oiii_data, reject_high * 100)
+        
+        # Mask data within valid range
+        ha_mask = (ha_data >= ha_low) & (ha_data <= ha_high)
+        oiii_mask = (oiii_data >= oiii_low) & (oiii_data <= oiii_high)
+        combined_mask = ha_mask & oiii_mask
+        
+        # Calculate median of valid data
+        if np.any(combined_mask):
+            ha_median = np.median(ha_data[combined_mask])
+            oiii_median = np.median(oiii_data[combined_mask])
+        else:
+            ha_median = np.median(ha_data)
+            oiii_median = np.median(oiii_data)
+        
+        # Avoid division by zero
+        if oiii_median == 0:
+            return oiii_data
+        
+        # Calculate base scale factor
+        scale_factor = ha_median / oiii_median
+        
+        # Apply strength modifier (interpolate between 1.0 and scale_factor)
+        adjusted_scale = 1.0 + (scale_factor - 1.0) * strength
+        
+        # Scale OIII to match Ha median level
+        normalized_oiii = oiii_data * adjusted_scale
+        
+        # Clip to [0, 1] range if needed
+        if np.any(normalized_oiii > 1.0) or np.any(normalized_oiii < 0):
+            normalized_oiii = np.clip(normalized_oiii, 0, 1)
+        
+        return normalized_oiii
+
+
+    def get_unique_filename(self, base_name: str) -> str:
+        """ Generate a unique filename by appending a number if the file exists """
+        if not os.path.exists(base_name):
+            return base_name
+        
+        # Split filename and extension
+        name, ext = os.path.splitext(base_name)
+        counter = 2
+        while os.path.exists(f"{name}-{counter}{ext}"):
+            counter += 1
+        return f"{name}-{counter}{ext}"
+    
     def on_blend(self):
         """ Blend button callback """
         if not self.ha_file or not self.oiii_file:
@@ -162,14 +307,8 @@ class NbMixerWindow(QWidget):
             ha_data = fits.getdata(self.ha_file)
             oiii_data = fits.getdata(self.oiii_file)
 
-            # TODO: Some normalization ideas...
-            #pHa = np.percentile(ha_data, 99)
-            #pO = np.percentile(oiii_data, 99)
-            #Ha_sig = np.median(ha_data) - np.median(bg_ha_data)
-            #OIII_sig = np.median(oiii_data) - median(bg_oiii_data)
-            #scale = pHa / pO
-            #print(f"scale: {scale}")
-            #oiii_data = oiii_data * scale
+            # Normalize OIII to match Ha median level using UI-controlled parameters
+            oiii_data = self.normalize_oiii(ha_data, oiii_data, self.reject_low, self.reject_high, self.strength)
 
             # Create RGB channels
             channels = [(self.mix[c]["ha"] / 100) * ha_data + (self.mix[c]["oiii"] / 100) * oiii_data
@@ -190,7 +329,8 @@ class NbMixerWindow(QWidget):
             header.add_history(f"NarrowBandMixer (Ha/OII) mix: R({r['ha']}%/{r['oiii']}%), "
                                f"G({g['ha']}%/{g['oiii']}%), B({b['ha']}%/{b['oiii']}%)")
 
-            out_name = "NB-Blended.fits"
+            #out_name = self.get_unique_filename("NB-Blended.fits")
+            out_name = "Unsaved-NB-Blended.fits"
             hdu = fits.PrimaryHDU(combined_data, header=header)
             hdu.writeto(out_name, overwrite=True)
 
@@ -200,6 +340,9 @@ class NbMixerWindow(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to blend images: {str(e)}")
 
+        finally:
+            if os.path.exists(out_name):
+                os.remove(out_name)
 
 def main():
     app = QApplication(sys.argv)
